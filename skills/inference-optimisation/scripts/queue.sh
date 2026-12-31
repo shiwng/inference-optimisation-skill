@@ -6,20 +6,11 @@
 #   nohup bash queue.sh ctl-a cand ctl-b > queue.log 2>&1 < /dev/null & disown
 # Run from your experiment directory (the one holding configs/ and ledger.jsonl).
 LOCK=${QUEUE_LOCK:-/tmp/inference-hillclimb.lock}
+exec 9>"$LOCK" || exit $?
 if command -v flock >/dev/null 2>&1; then
-  exec 9>"$LOCK"; flock 9
+  flock 9 || exit $?
 else
-  # flock(1) is Linux-only (it is missing on macOS); a directory lock is atomic on both.
-  until mkdir "$LOCK.d" 2>/dev/null; do
-    pid=$(cat "$LOCK.d/pid" 2>/dev/null)
-    if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-      rm -rf "$LOCK.d"; continue    # the holder died without cleaning up: take over
-    fi
-    sleep 5
-  done
-  echo $$ > "$LOCK.d/pid"
-  trap 'rm -rf "$LOCK.d"; exit' INT TERM
-  trap 'rm -rf "$LOCK.d"' EXIT
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || exit $?
 fi
 for n in "$@"; do
   python3 "${BENCH:-$(dirname "$0")/bench.py}" run "configs/$n.json" ${BENCH_FLAGS:-} > "runs-$n.log" 2>&1

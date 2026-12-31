@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Regression test for queue.sh's lock: two concurrent queues must not overlap, a dead
-# holder's lock must be taken over, and an interrupted queue must release it.
+# Regression test for queue.sh: concurrent queues do not overlap, and the lock
+# is released when its holder exits.
 # Issue #1: flock(1) is missing on macOS, so the fallback path runs there. Run from anywhere:
 #   bash tests/test_queue_lock.sh
 set -u
@@ -21,6 +21,7 @@ cat > "$TMP/bench.py" <<'PY'
 import os, sys, time
 with open(os.environ["TRACE"], "a") as f:
     f.write(f"start {sys.argv[2]} {time.time()}\n")
+    f.flush()
     time.sleep(2)
     f.write(f"end {sys.argv[2]} {time.time()}\n")
 PY
@@ -29,13 +30,19 @@ fail=0
 overlap() {
   python3 - "$TRACE" <<'PY'
 import sys
-prev_end = 0.0
+active = None
 for line in open(sys.argv[1]):
-    parts = line.split()
-    if parts[0] == "start" and float(parts[2]) < prev_end:
-        sys.exit("FAIL: two benches overlapped - the queue did not serialize")
-    if parts[0] == "end":
-        prev_end = float(parts[2])
+    event, job, _ = line.split()
+    if event == "start":
+        if active is not None:
+            sys.exit("FAIL: two benches overlapped")
+        active = job
+    elif active != job:
+        sys.exit("FAIL: unmatched bench completion")
+    else:
+        active = None
+if active is not None:
+    sys.exit("FAIL: incomplete bench")
 PY
 }
 
@@ -44,24 +51,30 @@ echo "1. two concurrent queues serialize"
 p1=$!
 (cd "$TMP" && bash "$Q" two > q2.log 2>&1) &
 p2=$!
-wait $p1; wait $p2
+wait "$p1" || fail=1; wait "$p2" || fail=1
 overlap || fail=1
-grep -q "QUEUE_DONE" "$TMP/q1.log" "$TMP/q2.log" || { echo "FAIL: a queue did not finish"; fail=1; }
+grep -q "QUEUE_DONE" "$TMP/q1.log" && grep -q "QUEUE_DONE" "$TMP/q2.log" || { echo "FAIL: a queue did not finish"; fail=1; }
 
-if ! command -v flock >/dev/null 2>&1; then
-  echo "2. a dead holder's directory lock is taken over"
-  mkdir "$QUEUE_LOCK.d" && echo 99999999 > "$QUEUE_LOCK.d/pid"
-  (cd "$TMP" && bash "$Q" one > q3.log 2>&1)
-  grep -q "QUEUE_DONE" "$TMP/q3.log" || { echo "FAIL: the stale lock wedged the queue"; fail=1; }
-
-  echo "3. an interrupted queue releases the lock"
-  (cd "$TMP" && bash "$Q" one > q4.log 2>&1) &
-  p4=$!
-  sleep 1
-  kill -INT $p4
-  wait $p4 2>/dev/null
-  for i in $(seq 1 10); do [ -d "$QUEUE_LOCK.d" ] || break; sleep 0.5; done
-  [ -d "$QUEUE_LOCK.d" ] && { echo "FAIL: the lock survived SIGINT"; fail=1; }
-fi
+echo "2. a queue waits for a holder and continues after the holder exits"
+: > "$TRACE"
+python3 - "$QUEUE_LOCK" "$TMP/held" <<'PYLOCK' &
+import fcntl, pathlib, sys, time
+with open(sys.argv[1], "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    pathlib.Path(sys.argv[2]).touch()
+    time.sleep(30)
+PYLOCK
+holder=$!
+for i in $(seq 1 100); do [ -e "$TMP/held" ] && break; sleep 0.05; done
+if [ ! -e "$TMP/held" ]; then kill "$holder" 2>/dev/null; exit 1; fi
+(cd "$TMP" && bash "$Q" one > q3.log 2>&1) &
+queued=$!
+sleep 1
+[ ! -s "$TRACE" ] || { echo "FAIL: queue ran while the lock was held"; fail=1; }
+kill "$holder"
+wait "$holder" 2>/dev/null
+wait "$queued" || fail=1
+grep -q "QUEUE_DONE" "$TMP/q3.log" || fail=1
+overlap || fail=1
 
 [ "$fail" -eq 0 ] && echo "ALL LOCK TESTS PASSED" || exit 1
